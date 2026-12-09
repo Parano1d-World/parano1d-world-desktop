@@ -52,6 +52,9 @@ async function build({ only, cache }) {
       setKey('CFBundleName', NAME); setKey('CFBundleDisplayName', NAME); setKey('CFBundleIdentifier', 'com.parano1dworld.wallet'); setKey('CFBundleShortVersionString', version);
       t = t.replace(/\t<key>ElectronAsarIntegrity<\/key>[\s\S]*?<\/dict>\n\t<\/dict>\n/, '');
       t = t.replace('</dict>\n</plist>', `\t<key>ElectronAsarIntegrity</key>\n\t<dict>\n\t\t<key>Resources/app.asar</key>\n\t\t<dict>\n\t\t\t<key>algorithm</key>\n\t\t\t<string>SHA256</string>\n\t\t\t<key>hash</key>\n\t\t\t<string>${headerSha}</string>\n\t\t</dict>\n\t</dict>\n</dict>\n</plist>`);
+      // Wallet Link: websites open the app with parano1d-wallet://link#… (see docs/WALLET-LINK.md).
+      t = t.replace(/\t<key>CFBundleURLTypes<\/key>[\s\S]*?<\/array>\n/, '');
+      t = t.replace('</dict>\n</plist>', `\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>CFBundleURLName</key>\n\t\t\t<string>com.parano1dworld.wallet.link</string>\n\t\t\t<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n\t\t\t\t<string>parano1d-wallet</string>\n\t\t\t</array>\n\t\t</dict>\n\t</array>\n</dict>\n</plist>`);
       fs.writeFileSync(P, t);
       flipFuses(path.join(app, 'Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework'), true);
       execFileSync('zip', ['-q', '-r', '-y', '-X', path.join(out, `Parano1d-World-Wallet-${version}-mac-${arch}.zip`), `${NAME}.app`], { cwd: d });

@@ -9,11 +9,46 @@ $ProgressPreference = 'SilentlyContinue'
 $ElectronVersion = '__ELECTRON_VERSION__'
 $Pins = @{ 'x64' = '__SHA_WIN_X64__'; 'arm64' = '__SHA_WIN_ARM64__' }
 $AppAsarSha = '__APP_ASAR_SHA__'
+# On-device verifier (the phones' node program; checks the chain itself, never sees a key). '' = not offered yet.
+$VerifierPins = @{ 'x64' = '__VERIFIER_WIN_X64__'; 'arm64' = '' }
+$Site = '__SITE__'; $ParUrl = '__PARAMS_URL__'; $ParSha = '__PARAMS_SHA__'; $ParTree = '__PARAMS_TREE__'
 $AppName = 'Parano1d World Wallet'
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 Get-ChildItem -LiteralPath $Here -File | Unblock-File -ErrorAction SilentlyContinue
 $Dest = Join-Path $env:LOCALAPPDATA 'Programs\Parano1dWorldWallet'
 function Say($m) { Write-Host "  $m" }
+# Same fingerprint as the build: "<sha256>  <name>" lines sorted by name, then SHA-256 of that text.
+function TreeSha($dir) {
+  $names = [string[]](Get-ChildItem $dir -File | ForEach-Object { $_.Name }); [Array]::Sort($names, [StringComparer]::Ordinal)
+  $lines = foreach ($n in $names) { '{0}  {1}' -f (Get-FileHash (Join-Path $dir $n) -Algorithm SHA256).Hash.ToLower(), $n }
+  $text = (($lines -join "`n") + "`n"); $sha = [Security.Cryptography.SHA256]::Create()
+  ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text)) | ForEach-Object { $_.ToString('x2') }) -join '' }
+# Optional: any problem and the wallet installs without it (it then keeps "checked by our node" labels).
+function Install-Verifier($resources, $previous) {
+  $pin = $VerifierPins[$arch]; $v = Join-Path $resources 'verifier'; $art = Join-Path $v 'artifacts'
+  if (-not $pin) { Say 'On-device verifier: not offered for this computer type yet (the wallet uses our node checks).'; return }
+  # The verifier and tar write progress and refusals to stderr: read them as text, not as script errors.
+  $ErrorActionPreference = 'Continue'
+  try {
+    New-Item -ItemType Directory -Force -Path $art -ErrorAction Stop | Out-Null
+    $exe = Join-Path $v 'paramo1d.exe'; $prevExe = Join-Path $previous 'verifier\paramo1d.exe'; $prevArt = Join-Path $previous 'verifier\artifacts'
+    if ((Test-Path $prevExe) -and (Get-FileHash $prevExe -Algorithm SHA256).Hash.ToLower() -eq $pin -and (Test-Path $prevArt) -and (TreeSha $prevArt) -eq $ParTree) {
+      Copy-Item $prevExe $exe -Force; Copy-Item (Join-Path $prevArt '*') $art -Force; Say 'On-device verifier: kept (unchanged and checked).'
+    } else {
+      Say 'Downloading the on-device verifier and its mainnet parameters (about 110 MB)...'
+      Invoke-WebRequest -Uri "$Site/downloads/desktop/verifier/win-$arch/paramo1d.exe" -OutFile $exe -UseBasicParsing -ErrorAction Stop
+      if ((Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() -ne $pin) { throw 'the program did not match its checksum' }
+      $tgz = Join-Path $tmp 'params.tar.gz'; Invoke-WebRequest -Uri $ParUrl -OutFile $tgz -UseBasicParsing -ErrorAction Stop
+      if ((Get-FileHash $tgz -Algorithm SHA256).Hash.ToLower() -ne $ParSha) { throw 'the parameters did not match their checksum' }
+      & tar.exe -xzf $tgz -C $art; if ($LASTEXITCODE -ne 0) { throw 'the parameters could not be unpacked' }
+      if ((TreeSha $art) -ne $ParTree) { throw 'the unpacked parameters did not match their checksum' }
+    }
+    # Self-test: it must run on this computer and refuse anything that signs.
+    $out = '{"op":"payment_authorize"}' | & $exe api 2>&1 | Out-String
+    if ($out -notmatch 'Operation not allowed') { throw 'it does not run on this computer' }
+    Say 'On-device verifier: installed and checked.'
+  } catch { Remove-Item $v -Recurse -Force -ErrorAction SilentlyContinue; Say "On-device verifier: skipped ($($_.Exception.Message)). The wallet works without it." }
+}
 function Fail($m) { Write-Host ""; Write-Host "  Installation stopped: $m" -ForegroundColor Red; if (-not $Quiet) { Read-Host '  Press Enter to close' | Out-Null }; exit 1 }
 
 Write-Host ""; Write-Host "  Parano1d World Desktop Wallet" -ForegroundColor Green; Write-Host ""
@@ -22,6 +57,15 @@ if (-not [Environment]::Is64BitOperatingSystem) { Fail '64-bit Windows 10 or 11 
 $asar = Join-Path $Here 'app.asar'
 if (-not (Test-Path $asar)) { Fail 'app.asar is missing. Extract the whole download first, then run Install.cmd from that folder.' }
 if ((Get-FileHash $asar -Algorithm SHA256).Hash.ToLower() -ne $AppAsarSha) { Fail 'The wallet app file does not match its published checksum. Download it again from parano1dworld.com.' }
+# Second, independent copy of the fingerprints in the public GitHub repo (D4). For this same build a mismatch stops the
+# install; when GitHub isn't republished for this build yet or can't be reached, say so and go on with the website's copy.
+try {
+  $gh = (Invoke-WebRequest 'https://raw.githubusercontent.com/Parano1d-World/parano1d-world-website/main/DOWNLOAD-SHA256SUMS.txt' -UseBasicParsing -TimeoutSec 15).Content
+  if ($gh.Length -lt 64000 -and $gh -match '(?m)^# Desktop Wallet build ([0-9a-f]+)\.' -and $Matches[1] -eq '__APP_BUILD__') {
+    if ($gh -match '(?m)^([0-9a-f]{64})  downloads/desktop/app\.asar\s*$' -and $Matches[1] -eq $AppAsarSha) { Say 'Fingerprint also matches the independent copy on GitHub.' }
+    else { Fail 'The wallet app fingerprint on GitHub does not match the website. Nothing was installed. Tell us at support.' }
+  } else { Say 'The GitHub copy of the fingerprints is not published for this build yet; checked against the website only.' }
+} catch { Say 'GitHub could not be reached; checked against the website only.' }
 
 $tmp = Join-Path $env:TEMP ("p1w-desktop-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -39,6 +83,7 @@ try {
   Copy-Item (Join-Path $Here 'icon.ico') (Join-Path $stage 'icon.ico') -Force
   Copy-Item (Join-Path $Here 'Uninstall.ps1') (Join-Path $stage 'Uninstall.ps1') -Force
   Rename-Item (Join-Path $stage 'electron.exe') "$AppName.exe"
+  Install-Verifier (Join-Path $stage 'resources') (Join-Path $Dest 'resources')
 
   # Lock the runtime down: it can't be used as a Node.js interpreter, ignores NODE_OPTIONS and --inspect,
   # only runs the app.asar we installed, encrypts its cookies and gets no extra file:// privileges.

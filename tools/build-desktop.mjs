@@ -7,18 +7,25 @@ import { createRequire } from 'node:module';
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const req = createRequire(path.join(root, 'tools/desktop-deps/package.json'));
 const asar = req('@electron/asar');
-const ELECTRON = '45.4.1', APP_VERSION = '1.0.0', SITE = process.env.P1W_DESKTOP_SITE || 'https://parano1dworld.com';
-const PINS = { SHA_WIN_X64: '2ba6223afa9121f42831fefe92c434334907540165294fc56697449d12e7cfe9', SHA_WIN_ARM64: '5ad2f09093cba71ad7dc8ddb2ef7261978c9130aa07e492556efe802f6ca74e9',
-  SHA_MAC_ARM64: 'd080c3b05a01bd16137f2c12ab9ebf083c577757fe846844ba325bafa8e8bdf4', SHA_MAC_X64: '1c80d2ccf71b02c8fd9940fd09cafe88090a48c1bab0193c79b597b08d890e79',
-  SHA_LINUX_X64: 'e1d077c7a087d7e344350ea0c5cd2b7dc5af3d9bf7979474f38e0fc1a560b875', SHA_LINUX_ARM64: '3da04c450fa682e3b80961e92a918a1c2a1a10796527a7e63dec7b8e466b6334' };
+const ELECTRON = '45.6.1', APP_VERSION = '1.0.0', SITE = process.env.P1W_DESKTOP_SITE || 'https://parano1dworld.com';
+const PINS = { SHA_WIN_X64: 'e7677a96d51a3c6f4eb6b3d9fc68600f50720e31b9d9ce2f5afab1bbe091348d', SHA_WIN_ARM64: 'f359c6cd94b73532a42a4d2837994ccf52c45afb59b592dac12279f24476edc9',
+  SHA_MAC_ARM64: 'dc75a922132e76691ab5fbbbd35c57faf0f584752ceb047cdb1cd207b3711eec', SHA_MAC_X64: '038b5d278513e9044f99d6848cb6fbe1fdf86665fc6ac620e4f08e8956130352',
+  SHA_LINUX_X64: 'c0970f342bf3d1483195437015f1bb0d319478f6c3d210d538ed21e4222f6a3c', SHA_LINUX_ARM64: '1943c907c218ad10579a0cab7b2a0e19c4ad3c3c0206f571de58b1cdba536213' }; // Electron 45.6.1 (8 Dec peer review: patch-level runtime update), from its official SHASUMS256.txt
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+// On-device verifier (the phones' node program, desktop/verifier): one program per computer type, built and live-tested
+// on that type (desktop/verifier/bin/<type>/), published here with a pinned SHA-256. Its mainnet parameters (94 MB) come
+// from the official paramo1d release, pinned too; PARAMS_TREE is the fingerprint of the unpacked files ("<sha>  <name>"
+// lines sorted by name, then SHA-256). A type without a tested program gets '' and installs without the verifier.
+const VERIFIER_TYPES = { VERIFIER_LINUX_X64: 'linux-x64/paramo1d', VERIFIER_LINUX_ARM64: 'linux-arm64/paramo1d', VERIFIER_MAC_X64: 'mac-x64/paramo1d', VERIFIER_MAC_ARM64: 'mac-arm64/paramo1d', VERIFIER_WIN_X64: 'win-x64/paramo1d.exe' };
+export const VERIFIER_PARAMS = { PARAMS_URL: 'https://github.com/ignotusnemo/paramo1d/releases/download/android-parameters-v2.1/paramo1d-mainnet-parameters-v2.1.tar.gz',
+  PARAMS_SHA: '87389c6958d8c8be8fe7db73775884ed9c60fe5ef49bf0806719d957d1711ba7', PARAMS_TREE: '9515c42c722dad4b1f8c31e5c7cf38e8f3c0260902241c37be3d5a300a41bb03' };
 export async function buildDesktop({ release = path.join(root, 'release'), out = path.join(root, 'release/downloads/desktop'), site = SITE } = {}) {
   const stage = fs.mkdtempSync('/tmp/p1w-desktop-'), app = path.join(stage, 'app');
   fs.mkdirSync(path.join(app, 'site'), { recursive: true });
   const skip = new Set(['downloads', '_worker.js', '_headers', '_routes.json', 'robots.txt', 'sitemap.xml', 'RELEASE-MANIFEST.json']);
   for (const e of fs.readdirSync(release)) if (!skip.has(e)) fs.cpSync(path.join(release, e), path.join(app, 'site', e), { recursive: true });
   fs.rmSync(path.join(app, 'site', 'merch', 'files'), { recursive: true, force: true }); // print files are for the printer only (40 MB); the app shows previews
-  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
+  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'second-copy.js', 'verifier-health.js', 'net-limits.js', 'keystore.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
   fs.copyFileSync(path.join(root, 'rig-companion', 'kit-verify.mjs'), path.join(app, 'kit-verify.mjs'));
   // The mining dashboard the Mac/Linux background service runs (mining-service.js), covered by the app.asar pin.
   fs.mkdirSync(path.join(app, 'rig-companion'), { recursive: true });
@@ -29,7 +36,9 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
   const siteDir = path.join(app, 'site'), idHash = crypto.createHash('sha256');
   for (const f of walkAll(app).sort()) idHash.update(path.relative(app, f) + '\0').update(fs.readFileSync(f)); // site + app code + dashboard
   const BUILD = idHash.digest('hex').slice(0, 16);
-  fs.writeFileSync(path.join(app, 'config.json'), JSON.stringify({ site, version: APP_VERSION, build: BUILD, kitPublicKey: fs.readFileSync(path.join(root, 'rig-companion', 'kit-public-key.pem'), 'utf8') }));
+  // Pins the running app checks its verifier against (self-test and background repair, verifier-health.js).
+  const programPins = {}; for (const rel of Object.values(VERIFIER_TYPES)) { const src = path.join(root, 'desktop/verifier/bin', rel); if (fs.existsSync(src)) programPins[rel.split('/')[0]] = sha(src); }
+  fs.writeFileSync(path.join(app, 'config.json'), JSON.stringify({ site, version: APP_VERSION, build: BUILD, verifier: { programs: programPins, paramsUrl: VERIFIER_PARAMS.PARAMS_URL, paramsSha: VERIFIER_PARAMS.PARAMS_SHA, paramsTree: VERIFIER_PARAMS.PARAMS_TREE }, kitPublicKey: fs.readFileSync(path.join(root, 'rig-companion', 'kit-public-key.pem'), 'utf8') }));
   fs.copyFileSync(path.join(root, 'deploy/brand/icon-512.png'), path.join(app, 'icon.png'));
   fs.rmSync(out, { recursive: true, force: true }); fs.mkdirSync(out, { recursive: true });
   const asarFile = path.join(out, 'app.asar');
@@ -37,7 +46,15 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
   const headerSha = crypto.createHash('sha256').update(asar.getRawHeader(asarFile).headerString).digest('hex');
   fs.copyFileSync(path.join(root, 'deploy/brand/icon-512.png'), path.join(out, 'icon.png'));
   execFileSync('python3', ['-c', `from PIL import Image; im=Image.open('${path.join(root, 'deploy/brand/icon-512.png')}').convert('RGBA'); im.save('${path.join(stage, 'icon.ico')}', sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)]); im.resize((1024,1024)).save('${path.join(out, 'icon.icns')}')`]);
-  const vars = { ...PINS, ELECTRON_VERSION: ELECTRON, APP_VERSION, SITE: site, APP_ASAR_SHA: sha(asarFile), ASAR_HEADER_SHA: headerSha, ICON_SHA: sha(path.join(out, 'icon.png')), ICNS_SHA: sha(path.join(out, 'icon.icns')) };
+  const verifierVars = {}, verifierFiles = [];
+  for (const [k, rel] of Object.entries(VERIFIER_TYPES)) {
+    const src = path.join(root, 'desktop/verifier/bin', rel);
+    if (!fs.existsSync(src)) { verifierVars[k] = ''; continue; }
+    const dst = path.join(out, 'verifier', rel); fs.mkdirSync(path.dirname(dst), { recursive: true }); fs.copyFileSync(src, dst);
+    if (fs.statSync(dst).size > 25 * 1024 * 1024) throw new Error('verifier over the 25 MiB Pages limit: ' + rel);
+    verifierVars[k] = sha(dst); verifierFiles.push('verifier/' + rel);
+  }
+  const vars = { ...PINS, ...verifierVars, ...VERIFIER_PARAMS, ELECTRON_VERSION: ELECTRON, APP_VERSION, APP_BUILD: BUILD, SITE: site, APP_ASAR_SHA: sha(asarFile), ASAR_HEADER_SHA: headerSha, ICON_SHA: sha(path.join(out, 'icon.png')), ICNS_SHA: sha(path.join(out, 'icon.icns')) };
   const fill = t => t.replace(/__([A-Z0-9_]+)__/g, (m, k) => { if (!(k in vars)) throw new Error('unfilled ' + m); return vars[k]; });
   const inst = path.join(root, 'desktop/installers');
   fs.writeFileSync(path.join(out, 'install.sh'), fill(fs.readFileSync(path.join(inst, 'install.sh'), 'utf8')), { mode: 0o755 });
@@ -75,7 +92,7 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
     const src = fs.existsSync(signedDir) ? fs.readdirSync(signedDir).find(f => f.endsWith(`-${k}.dmg`)) : null;
     if (src && fs.statSync(path.join(signedDir, src)).size > 1e6) { fs.copyFileSync(path.join(signedDir, src), path.join(out, name)); macFiles.push(name); }
   }
-  const listed = ['Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'install.sh', 'app.asar', 'icon.png', 'icon.icns', ...macFiles];
+  const listed = ['Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'install.sh', 'app.asar', 'icon.png', 'icon.icns', ...macFiles, ...verifierFiles];
   fs.writeFileSync(path.join(out, 'SHA256SUMS'), listed.map(f => `${sha(path.join(out, f))}  ${f}`).join('\n') + '\n');
   { const page = path.join(path.dirname(path.dirname(out)), 'desktop-wallet.html');
     if (fs.existsSync(page)) { const t = fs.readFileSync(page, 'utf8').split('__SHA_INSTALL_SH__').join(sha(path.join(out, 'install.sh'))).split('__SHA_WIN_ZIP_UPPER__').join(sha(path.join(out, 'Parano1d-World-Wallet-Windows.zip')).toUpperCase()).split('__SHA_LINUX_DEB__').join(sha(path.join(out, 'Parano1d-World-Wallet-Linux.deb'))); fs.writeFileSync(page, t); } }

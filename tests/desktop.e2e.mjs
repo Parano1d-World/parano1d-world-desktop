@@ -9,8 +9,8 @@ const req = createRequire(path.join(root, 'tools/desktop-deps/package.json'));
 const { DASHBOARD } = createRequire(import.meta.url)('../desktop/local-ports.js'); // the one local address the app may open
 const { _electron } = req('playwright-core'); const fuses = req('@electron/fuses'); const asar = req('@electron/asar');
 const ZIP = process.env.P1W_ELECTRON_LINUX_ZIP || '/tmp/el/electron-linux.zip', PORT = 8831, SITE = `http://127.0.0.1:${PORT}`;
-if (!fs.existsSync(ZIP)) { fs.mkdirSync(path.dirname(ZIP), { recursive: true }); execFileSync('curl', ['-fsSL', '-o', ZIP, 'https://github.com/electron/electron/releases/download/v45.4.1/electron-v45.4.1-linux-x64.zip']); }
-if (execFileSync('sha256sum', [ZIP]).toString().slice(0, 64) !== 'e1d077c7a087d7e344350ea0c5cd2b7dc5af3d9bf7979474f38e0fc1a560b875') { console.log('FAIL Electron runtime checksum'); process.exit(1); }
+if (!fs.existsSync(ZIP)) { fs.mkdirSync(path.dirname(ZIP), { recursive: true }); execFileSync('curl', ['-fsSL', '-o', ZIP, 'https://github.com/electron/electron/releases/download/v45.6.1/electron-v45.6.1-linux-x64.zip']); }
+if (execFileSync('sha256sum', [ZIP]).toString().slice(0, 64) !== 'c0970f342bf3d1483195437015f1bb0d319478f6c3d210d538ed21e4222f6a3c') { console.log('FAIL Electron runtime checksum'); process.exit(1); }
 let xvfb = null; if (!process.env.DISPLAY) { xvfb = spawn('Xvfb', [':57', '-ac', '-screen', '0', '1400x1000x24'], { stdio: 'ignore' }); process.env.DISPLAY = ':57'; await new Promise(r => setTimeout(r, 800)); }
 const results = []; const check = (n, c) => { results.push(!!c); console.log((c ? 'ok   ' : 'FAIL ') + n); return !!c; };
 const W = fs.mkdtempSync('/tmp/p1w-desk-e2e-'); fs.chmodSync(W, 0o755);
@@ -26,7 +26,7 @@ try {
   // App folder exactly as the build makes it, but pointed at the mock site.
   const app = path.join(W, 'app'); fs.mkdirSync(path.join(app, 'site'), { recursive: true });
   for (const e of fs.readdirSync(path.join(root, 'release'))) if (!['downloads', '_worker.js', '_headers'].includes(e)) fs.cpSync(path.join(root, 'release', e), path.join(app, 'site', e), { recursive: true });
-  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
+  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'second-copy.js', 'verifier-health.js', 'net-limits.js', 'keystore.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
   fs.copyFileSync(path.join(root, 'rig-companion', 'kit-verify.mjs'), path.join(app, 'kit-verify.mjs'));
   // The mining dashboard the Mac/Linux background service runs (mining-service.js), covered by the app.asar pin.
   fs.mkdirSync(path.join(app, 'rig-companion'), { recursive: true });
@@ -44,7 +44,8 @@ try {
     check('appearance menu works in a narrow window (above the logo)', okAll); await pg.setViewportSize({ width: 1200, height: 860 }); }
   check('renderer cannot reach the internet directly', await pg.evaluate(() => fetch('https://example.com/').then(() => false, () => true)));
   check('renderer has no Node.js', await pg.evaluate(() => typeof require === 'undefined' && typeof process === 'undefined'));
-  check('on-device verifier route answers honestly when no verifier is bundled (never claims verified)', await pg.evaluate(() => fetch('/local/verifier/status').then(r => r.json()).then(j => j.ok === true && j.available === false)) && await pg.evaluate(() => fetch('/local/verifier/tx?id=' + 'a'.repeat(64)).then(r => r.status === 404)));
+  check('on-device verifier route answers honestly when no verifier is bundled (never claims verified)', await pg.evaluate(() => fetch('/local/verifier/status').then(r => r.json()).then(j => j.ok === true && j.available === false && ['pending', 'missing'].includes(j.selfTest) && j.offered === false)) && await pg.evaluate(() => fetch('/local/verifier/tx?id=' + 'a'.repeat(64)).then(r => r.status === 404)));
+  check('keystore route: reports availability, never makes a secret unless asked to create one', await pg.evaluate(async () => { const st = await fetch('/local/keystore/status').then(r => r.json()); const r = await fetch('/local/keystore/secret', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }); const st2 = await fetch('/local/keystore/status').then(r => r.json()); return st.ok === true && typeof st.available === 'boolean' && st.exists === false && r.status === 503 && st2.exists === false; }));
   check('desktop app hides website-only items (extension card, game link)', await pg.evaluate(() => { location.hash = '#Wallet'; return new Promise(r => setTimeout(() => r(!document.getElementById('vx-extension') && !document.querySelector('a[href="/desktop-wallet"]')), 600)); }));
   check('data comes through the /api proxy (explorer status)', await pg.evaluate(() => fetch('/api/explorer/status').then(r => r.ok)));
   // Wallet: create through the vault module, unlock, fund, send.
@@ -84,7 +85,7 @@ try {
   await pg.waitForSelector('#pr-ok', { timeout: 30000 });
   check('payment review shows the node-planned fee', (await pg.textContent('#modal-root')).includes('0.009000 NOID'));
   await pg.click('#pr-ok'); await pg.waitForSelector('#vx-pin-form'); await pg.fill('#vx-pin', '480263'); await pg.click('#vx-pin-form button[type=submit]');
-  check('signed in the desktop app and accepted by the node', await until(async () => (await pg.textContent('#modal-root')).includes('sent to the network'), 150000));
+  check('signed in the desktop app and accepted by the node (back on Home with "Sent … · confirming")', await until(async () => ((await pg.evaluate(() => document.querySelector('.p1w-banners')?.textContent || '')).includes('· confirming')), 150000));
   check('other features work: Explorer, Chat, Mining pages render', await (async () => { for (const r of ['Explorer', 'Chat', 'Mining', 'NFTs', 'Receive']) { await pg.evaluate(h => { location.hash = '#' + h; }, r); await pg.waitForTimeout(800); if (!(await pg.locator('#page h1, #page h2').count())) return false; } return true; })());
   // Mining in the Desktop Wallet: the live download list, a verified rig-kit save, the dashboard link, and updates.
   { const kitFile = path.join(root, 'release/downloads/parano1d-world-rig-kit.zip'), kitSha = execFileSync('sha256sum', [kitFile]).toString().slice(0, 64), DL0 = path.join(HOME, 'Downloads');
@@ -149,7 +150,7 @@ try {
     const page = fs.readFileSync(path.join(root, 'release/desktop-wallet.html'), 'utf8');
     check('download page shows the real checksums and never pipes a download into a shell', !/__SHA_/.test(page) && page.includes(sha(path.join(D, 'install.sh'))) && !/install\.sh \| sh\b/.test(page));
     const srv2 = path.join(W, 'srv'), dd = path.join(srv2, 'downloads/desktop'); fs.mkdirSync(dd, { recursive: true });
-    for (const f of fs.readdirSync(D)) fs.copyFileSync(path.join(D, f), path.join(dd, f));
+    fs.cpSync(D, dd, { recursive: true });   // includes the verifier/<type>/ folders
     fs.appendFileSync(path.join(dd, 'app.asar'), 'tampered');
     const inst = path.join(W, 'inst.sh'); fs.writeFileSync(inst, fs.readFileSync(path.join(D, 'install.sh'), 'utf8').replace(/^SITE=.*$/m, "SITE='http://127.0.0.1:8833'").replace("--proto '=https' ", ''));
     const hs = spawn('python3', ['-m', 'http.server', '8833', '--bind', '127.0.0.1'], { cwd: srv2, stdio: 'ignore' }); await new Promise(r => setTimeout(r, 1200));

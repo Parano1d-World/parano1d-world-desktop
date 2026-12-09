@@ -2,7 +2,7 @@
 // internet as code), runs in a sandboxed renderer with no Node access, and can only talk to parano1dworld.com's
 // /api/ routes through this process. Keys are created, encrypted and used only inside the window, as on the website.
 'use strict';
-const { app, BrowserWindow, protocol, session, shell, net, Menu, dialog } = require('electron');
+const { app, BrowserWindow, protocol, session, shell, net, Menu, dialog, safeStorage } = require('electron');
 const { spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -14,6 +14,7 @@ const PARTITION = 'persist:p1w-wallet';
 const ROOT = path.join(__dirname, 'site');
 const API_PREFIXES = ['/api/'];
 const MAX_BODY = 4_400_000;
+const { MAX_RESPONSE, readCapped } = require('./net-limits.js');
 const CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; frame-src 'none'; worker-src 'self'; manifest-src 'self'; media-src 'none'; require-trusted-types-for 'script'; trusted-types parano1d-html parano1d-engine";
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.webmanifest': 'application/manifest+json',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.wasm': 'application/wasm', '.txt': 'text/plain; charset=utf-8' };
@@ -34,6 +35,7 @@ async function serve(req) {
   if (u.host !== HOST) return new Response('Not found', { status: 404 });
   if (API_PREFIXES.some(p => u.pathname.startsWith(p))) return proxy(req, u);
   if (u.pathname.startsWith('/local/verifier/')) return verifierRoute(req, u);
+  if (u.pathname.startsWith('/local/keystore/')) return keystoreRoute(req, u);
   if (u.pathname === '/downloads/manifest.json' && req.method === 'GET') return liveManifestRoute();
   if (u.pathname.startsWith('/downloads/')) return new Response('Not found', { status: 404 });
   if (u.pathname === '/local/rigkit' && req.method === 'POST') return rigKitRoute();
@@ -56,7 +58,7 @@ async function proxy(req, u) {
   if (req.method === 'POST') { const buf = Buffer.from(await req.arrayBuffer()); if (buf.length > MAX_BODY) return new Response('{"ok":false,"error":"Too large"}', { status: 413 }); body = buf; }
   try {
     const r = await net.fetch(SITE + u.pathname + u.search, { method: req.method, headers, body, redirect: 'error', bypassCustomProtocolHandlers: true, credentials: 'omit', cache: 'no-store' });
-    const out = Buffer.from(await r.arrayBuffer());
+    const out = await readCapped(r, MAX_RESPONSE); if (!out) return new Response('{"ok":false,"error":"The answer was larger than this app accepts, so it was not used."}', { status: 502, headers: secure({ 'content-type': 'application/json', 'cache-control': 'no-store' }) });
     return new Response(out, { status: r.status, headers: secure({ 'content-type': r.headers.get('content-type') || 'application/json', 'cache-control': 'no-store' }) });
   } catch { return new Response('{"ok":false,"error":"Parano1d World is unreachable. Check your internet connection."}', { status: 503, headers: { 'content-type': 'application/json' } }); }
 }
@@ -65,17 +67,23 @@ async function proxy(req, u) {
 // to the app with its pinned mainnet verification parameters. It talks to mainnet peers directly, checks headers,
 // the recursive State proof and receipts itself, and never signs or sends anything ("api" allows read-only ops).
 // The window reaches it only through p1w://wallet/local/verifier/*; one job runs at a time.
-const VERIFIER_DIR = path.join(app.isPackaged ? process.resourcesPath : __dirname, 'verifier');
-const VERIFIER_BIN = path.join(VERIFIER_DIR, process.platform === 'win32' ? 'paramo1d.exe' : 'paramo1d');
-const VERIFIER_ARTIFACTS = path.join(VERIFIER_DIR, 'artifacts');
+// No silent fallback: the verifier is used only after its self-test passes (verifier-health.js: pinned program,
+// pinned parameters, runs here and refuses to sign). Until then, and whenever it fails, every answer keeps the
+// node-checked label and a repair is tried in the background at most once an hour.
 const verifierData = () => path.join(app.getPath('userData'), 'verifier-data');
-const verifierAvailable = () => { try { return fs.statSync(VERIFIER_BIN).isFile() && fs.statSync(VERIFIER_ARTIFACTS).isDirectory(); } catch { return false; } };
+let health = null;
+const verifierHealth = () => health || (health = require('./verifier-health.js').createVerifierHealth({ bundledDir: path.join(app.isPackaged ? process.resourcesPath : __dirname, 'verifier'),
+  dataDir: app.getPath('userData'), pins: CONFIG.verifier || {}, site: SITE, fetchFn: (u, o) => net.fetch(u, { ...o, bypassCustomProtocolHandlers: true }) }));
+const verifierAvailable = () => verifierHealth().state().test === 'ok';
+const verifierBin = () => path.join(verifierHealth().dir(), verifierHealth().exe);
+const verifierArtifacts = () => path.join(verifierHealth().dir(), 'artifacts');
+function verifierWatch() { const h = verifierHealth(); const tick = () => h.selfTest().then(st => { if (st.test !== 'ok') h.repair().catch(() => {}); else if (fullNode.on && !fullNode.timer) fullNodeTick(); }).catch(() => {}); tick(); setInterval(tick, 10 * 60_000).unref?.(); }
 let verifierBusy = null;
 function runVerifier(request, timeoutMs) {
   if (verifierBusy) return verifierBusy.then(() => runVerifier(request, timeoutMs), () => runVerifier(request, timeoutMs));
   const job = new Promise((resolve, reject) => {
     fs.mkdirSync(verifierData(), { recursive: true });
-    const child = spawn(VERIFIER_BIN, ['api'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { PATH: process.env.PATH || '', SYSTEMROOT: process.env.SYSTEMROOT || '', RUST_BACKTRACE: '0' } });
+    const child = spawn(verifierBin(), ['api'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, env: { PATH: process.env.PATH || '', SYSTEMROOT: process.env.SYSTEMROOT || '', RUST_BACKTRACE: '0' } });
     let out = '', err = '';
     const timer = setTimeout(() => { child.kill(); reject(new Error('The on-device check took too long and was stopped.')); }, timeoutMs);
     child.stdout.on('data', d => { if (out.length < 8_000_000) out += d; });
@@ -84,20 +92,43 @@ function runVerifier(request, timeoutMs) {
     child.on('close', code => { clearTimeout(timer);
       if (code !== 0) { const line = err.split('\n').find(l => l.startsWith('Error:')) || 'Error: The on-device verifier failed'; return reject(new Error(line.replace(/^Error:\s*/, '').slice(0, 240))); }
       try { resolve(JSON.parse(out)); } catch { reject(new Error('The on-device verifier returned unreadable output.')); } });
-    child.stdin.end(JSON.stringify({ ...request, artifacts: VERIFIER_ARTIFACTS, data_dir: verifierData() }));
+    child.stdin.end(JSON.stringify({ ...request, artifacts: verifierArtifacts(), data_dir: verifierData() }));
   });
   verifierBusy = job.finally(() => { verifierBusy = null; });
   return job;
 }
 const jsonRes = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: secure({ 'content-type': 'application/json', 'cache-control': 'no-store' }) });
+// "Run a full node on this computer" (owner request 7 Dec 2026; off unless switched on): the verifier keeps syncing
+// in the background (headers, the recursive State proof, from mainnet peers), so the wallet's answers are checked here
+// first and are already current when asked. Every 3 minutes at most, one job at a time, never while another runs.
+const fullNodeFile = () => path.join(app.getPath('userData'), 'full-node.json');
+// On by default (owner, 7 Dec 2026): only an explicit "off" saved by the Settings switch turns it off.
+const fullNode = { on: true, last: null, height: null, error: null, timer: null };
+try { fullNode.on = JSON.parse(fs.readFileSync(fullNodeFile(), 'utf8')).on !== false; } catch {}
+function fullNodeHeight() { try { const a = JSON.parse(fs.readFileSync(path.join(verifierData(), 'accepted.json'), 'utf8')); return [a?.verified?.verified_headers?.height, a?.verified?.height, a?.height].find(Number.isSafeInteger) ?? null; } catch { return null; } }
+function fullNodeTick() {
+  clearTimeout(fullNode.timer); if (!fullNode.on) return;
+  const next = () => { fullNode.timer = setTimeout(fullNodeTick, 3 * 60_000); fullNode.timer.unref?.(); };
+  if (!verifierAvailable() || verifierBusy) return next();
+  runVerifier({ op: 'sync_once' }, 25 * 60_000).then(() => { fullNode.last = Date.now(); fullNode.error = null; fullNode.height = fullNodeHeight(); }, e => { fullNode.error = String(e.message || e).slice(0, 200); }).finally(next);
+}
+function setFullNode(on) { fullNode.on = Boolean(on); try { fs.writeFileSync(fullNodeFile(), JSON.stringify({ on: fullNode.on })); } catch {} if (fullNode.on) fullNodeTick(); else clearTimeout(fullNode.timer); }
 async function verifierRoute(req, u) {
   const what = u.pathname.slice('/local/verifier/'.length);
+  if (what === 'fullnode') {
+    if (req.method === 'POST') { let b = null; try { b = JSON.parse(await req.text()); } catch {} if (typeof b?.on !== 'boolean') return jsonRes({ ok: false, error: 'Expected { on: true|false }' }, 400);
+      if (b.on && !verifierAvailable()) return jsonRes({ ok: false, error: 'The on-device verifier has not passed its self-test on this computer yet.' }, 409); setFullNode(b.on); }
+    return jsonRes({ ok: true, on: fullNode.on, available: verifierAvailable(), last: fullNode.last, height: fullNode.height ?? fullNodeHeight(), error: fullNode.error, busy: Boolean(verifierBusy) });
+  }
   if (req.method !== 'GET' && !(req.method === 'POST' && what === 'send')) return jsonRes({ ok: false, error: 'Method not allowed' }, 405);
   if (what === 'status') {
     let accepted = null; try { accepted = JSON.parse(fs.readFileSync(path.join(verifierData(), 'accepted.json'), 'utf8')); } catch {}
-    return jsonRes({ ok: true, available: verifierAvailable(), busy: Boolean(verifierBusy), accepted: accepted && Number.isSafeInteger(accepted.height) ? { height: accepted.height } : null });
+    // accepted.json is the node program's sync record: the verified height sits under "verified" (older records: top level).
+    const h = [accepted?.verified?.verified_headers?.height, accepted?.verified?.height, accepted?.height].find(Number.isSafeInteger);
+    const hs = verifierHealth().state();
+    return jsonRes({ ok: true, available: hs.test === 'ok', selfTest: hs.test, offered: hs.offered, repairing: hs.repairing, busy: Boolean(verifierBusy), accepted: h !== undefined ? { height: h } : null });
   }
-  if (!verifierAvailable()) return jsonRes({ ok: false, error: 'The on-device verifier is not installed in this build.' }, 404);
+  if (!verifierAvailable()) return jsonRes({ ok: false, error: 'The on-device verifier has not passed its self-test on this computer, so nothing was verified here.' }, 404);
   try {
     if (what === 'sync') return jsonRes({ ok: true, result: await runVerifier({ op: 'sync_once' }, 25 * 60_000) });
     if (what === 'tx') {
@@ -121,6 +152,14 @@ async function verifierRoute(req, u) {
       await runVerifier({ op: 'sync_once' }, 25 * 60_000);
       return jsonRes({ ok: true, result: await runVerifier({ op: 'payment_context', address: a, paranoid_mode: true }, 5 * 60_000) });
     }
+    // D3 (6 Dec 2026): tokens and NFTs from the asset State this computer verified itself (read-only). A verifier
+    // that predates this answers "Operation not allowed"; the window then keeps the node-checked label.
+    if (what === 'holdings') {
+      const a = (u.searchParams.get('address') || '').toLowerCase(); if (!/^o1[a-z0-9]{20,140}$/.test(a)) return jsonRes({ ok: false, error: 'Invalid address' }, 400);
+      await runVerifier({ op: 'sync_once' }, 25 * 60_000);
+      try { return jsonRes({ ok: true, result: await runVerifier({ op: 'native_holdings', owner: a }, 5 * 60_000) }); }
+      catch (e) { if (/not allowed/i.test(String(e?.message || e))) return jsonRes({ ok: false, unsupported: true, error: 'This verifier version cannot check tokens yet.' }, 501); throw e; }
+    }
     if (what === 'send') {
       const body = Buffer.from(await req.arrayBuffer()); if (body.length > 9 * 1024 * 1024) return jsonRes({ ok: false, error: 'Payment too large' }, 413);
       let b; try { b = JSON.parse(body.toString('utf8')); } catch { return jsonRes({ ok: false, error: 'Invalid request' }, 400); }
@@ -130,6 +169,21 @@ async function verifierRoute(req, u) {
     }
     return jsonRes({ ok: false, error: 'Not found' }, 404);
   } catch (e) { return jsonRes({ ok: false, error: String(e.message || e).slice(0, 240) }, 502); }
+}
+
+// ---- Optional: tie the wallet to this computer's keystore (keystore.js). Off unless switched on in Settings. ----
+let keystore = null;
+const theKeystore = () => keystore || (keystore = require('./keystore.js').createKeystore({ safeStorage, file: path.join(app.getPath('userData'), 'vault-keystore.bin') }));
+async function keystoreRoute(req, u) {
+  const what = u.pathname.slice('/local/keystore/'.length), ks = theKeystore();
+  if (what === 'status' && req.method === 'GET') return jsonRes({ ok: true, available: ks.available(), exists: ks.exists() });
+  if (what === 'secret' && req.method === 'POST') {
+    const body = Buffer.from(await req.arrayBuffer()); if (body.length > 200) return jsonRes({ ok: false, error: 'Invalid request' }, 400);
+    let create = false; try { create = JSON.parse(body.toString('utf8') || '{}').create === true; } catch { return jsonRes({ ok: false, error: 'Invalid request' }, 400); }
+    const k = ks.secret({ create }); if (!k) return jsonRes({ ok: false, error: 'This computer\u2019s keystore did not give the wallet\u2019s secret.' }, 503);
+    try { return jsonRes({ ok: true, secret: k.toString('base64') }); } finally { k.fill(0); }
+  }
+  return jsonRes({ ok: false, error: 'Not found' }, 404);
 }
 
 // Links leave the app only to the default browser: any https page, plus exactly one local address, the mining
@@ -211,8 +265,14 @@ async function uninstallRoute(req) {
   } catch (e) { return jsonRes({ ok: false, error: 'The uninstaller could not start.' }); }
   setTimeout(() => app.quit(), 700); return jsonRes({ ok: true });
 }
+// D4 (6 Dec 2026): a second, independent copy of the download fingerprints lives in the public GitHub repo. An update
+// is offered only with both copies read; if they disagree for the app file, the app says not to install it.
+const { secondCopy: second, GITHUB_SUMS } = require('./second-copy.js');
+const secondCopy = version => second(version, { site: () => fetchSite('/downloads/desktop/SHA256SUMS', 'text/plain').then(r => r.text()),
+  github: () => net.fetch(GITHUB_SUMS, { headers: { accept: 'text/plain' }, redirect: 'error', bypassCustomProtocolHandlers: true, credentials: 'omit', signal: AbortSignal.timeout(15000) }).then(r => { if (!r.ok) throw new Error('unreachable'); return r.text(); }) });
 async function updateRoute() {
-  try { const v = await (await fetchSite('/downloads/desktop/version.json', 'application/json')).json(); const latest = String(v?.build || ''); return jsonRes({ ok: true, current: BUILD, latest, version: String(v?.version || ''), available: !!(BUILD && latest && latest !== BUILD) }); }
+  try { const v = await (await fetchSite('/downloads/desktop/version.json', 'application/json')).json(); const latest = String(v?.build || ''), version = String(v?.version || ''), available = !!(BUILD && latest && latest !== BUILD);
+    return jsonRes({ ok: true, current: BUILD, latest, version, available, second: available ? await secondCopy(latest) : null }); }
   catch { return jsonRes({ ok: false, available: false }); }
 }
 
@@ -242,6 +302,7 @@ app.on('web-contents-created', (_e, wc) => {
 app.whenReady().then(() => {
   const ses = session.fromPartition(PARTITION);
   ses.protocol.handle(SCHEME, serve);
+  verifierWatch(); // background self-test now, repair when needed (at most hourly); never blocks the window
   // Nothing in the window may reach the network directly: only p1w:// (served above), data: images and devtools-free.
   ses.webRequest.onBeforeRequest((d, cb) => cb({ cancel: !(d.url.startsWith(ORIGIN + '/') || d.url.startsWith('data:') || d.url.startsWith('blob:' + ORIGIN)) }));
   ses.setPermissionRequestHandler((_wc, perm, cb) => cb(['clipboard-sanitized-write', 'clipboard-read'].includes(perm)));
@@ -254,6 +315,27 @@ app.whenReady().then(() => {
   createWindow();
   app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
 });
-app.on('second-instance', () => { const w = BrowserWindow.getAllWindows()[0]; if (w) { if (w.isMinimized()) w.restore(); w.focus(); } });
+// Wallet Link (6 Dec 2026): a website's "Connect with Desktop Wallet" opens parano1d-wallet://link#p1wc1.<sid>.<key>.
+// Only that exact shape is accepted; it opens a small wallet window (walletlink.html, served from this app) where the
+// person sees the site and approves. Keys stay in this app; the link carries only a one-time id and a public key.
+const LINK = /^parano1d-wallet:\/\/link\/?#(p1wc1\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{87})$/;
+let pendingLink = null, linkWin = null;
+const linkFrom = list => { for (const a of [].concat(list || [])) { const m = String(a).match(LINK); if (m) return m[1]; } return null; };
+function openLink(payload) {
+  if (!payload) return; if (!app.isReady()) { pendingLink = payload; return; }
+  if (linkWin && !linkWin.isDestroyed()) linkWin.close();
+  linkWin = new BrowserWindow({ width: 460, height: 760, minWidth: 380, minHeight: 560, show: false, backgroundColor: '#050a07', title: 'Parano1d World · Wallet Link', autoHideMenuBar: true, icon: path.join(__dirname, 'icon.png'),
+    webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, nodeIntegrationInWorker: false, webSecurity: true, allowRunningInsecureContent: false,
+      experimentalFeatures: false, webviewTag: false, spellcheck: false, devTools: !app.isPackaged && process.env.P1W_DEVTOOLS === '1', navigateOnDragDrop: false, safeDialogs: true } });
+  linkWin.webContents.on('will-navigate', (e, url) => { if (!url.startsWith(ORIGIN + '/walletlink.html')) e.preventDefault(); });
+  linkWin.webContents.on('will-redirect', e => e.preventDefault());
+  linkWin.once('ready-to-show', () => { linkWin.show(); linkWin.focus(); });
+  linkWin.loadURL(ORIGIN + '/walletlink.html#' + payload);
+}
+if (!process.defaultApp) app.setAsDefaultProtocolClient('parano1d-wallet');
+app.on('open-url', (e, url) => { e.preventDefault(); openLink(linkFrom(url)); });
+pendingLink = linkFrom(process.argv);
+app.whenReady().then(() => { if (pendingLink) { const p = pendingLink; pendingLink = null; setTimeout(() => openLink(p), 300); } });
+app.on('second-instance', (_e, argv) => { const l = linkFrom(argv); if (l) return openLink(l); const w = BrowserWindow.getAllWindows()[0]; if (w) { if (w.isMinimized()) w.restore(); w.focus(); } });
 app.on('before-quit', () => { app.isQuitting = true; });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

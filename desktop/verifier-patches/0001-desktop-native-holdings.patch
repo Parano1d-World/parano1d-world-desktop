@@ -1,0 +1,13 @@
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -109,7 +109,9 @@
+             let request: serde_json::Value = serde_json::from_slice(&input)?;
+             let op = request["op"].as_str().unwrap_or("");
+             anyhow::ensure!(
+-                matches!(op, "sync_once" | "transaction_status" | "receipt_check" | "peer_wallet_probe" | "payment_context" | "broadcast_send"),
++                matches!(op, "sync_once" | "transaction_status" | "receipt_check" | "peer_wallet_probe" | "payment_context" | "broadcast_send"
++                    // Desktop Wallet D3 (6 Dec 2026): tokens and NFTs from the asset State this computer verified (read-only).
++                    | "native_holdings" | "native_collections" | "native_markets" | "native_listings"),
+                 "Operation not allowed"
+             );
+             // Like the phones: a receipt is checked only against the already accepted local boundary (no implicit sync).

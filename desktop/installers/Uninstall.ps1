@@ -8,6 +8,7 @@ Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($Dest, [StringCompa
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) "$AppName.lnk") -Force
 Remove-Item (Join-Path ([Environment]::GetFolderPath('Desktop')) "$AppName.lnk") -Force
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Parano1dWorldWallet' -Recurse -Force
+Remove-Item 'HKCU:\Software\Classes\parano1d-wallet' -Recurse -Force -ErrorAction SilentlyContinue
 $data = Join-Path $env:APPDATA $AppName
 if ($RemoveWalletData) { Remove-Item $data -Recurse -Force; Write-Host '  Wallet data on this computer removed.' }
 elseif (Test-Path $data) { Write-Host "  Your encrypted wallet data was kept in $data (reinstalling opens it again)." }

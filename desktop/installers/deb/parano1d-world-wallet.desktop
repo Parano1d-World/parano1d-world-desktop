@@ -7,3 +7,4 @@ Icon=/usr/lib/parano1d-world-wallet/icon.png
 Terminal=false
 Categories=Finance;Network;
 StartupWMClass=Parano1d World Wallet
+MimeType=x-scheme-handler/parano1d-wallet;
