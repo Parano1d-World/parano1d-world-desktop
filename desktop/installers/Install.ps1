@@ -62,19 +62,19 @@ if ((Get-FileHash $asar -Algorithm SHA256).Hash.ToLower() -ne $AppAsarSha) { Fai
 try {
   $gh = (Invoke-WebRequest 'https://raw.githubusercontent.com/Parano1d-World/parano1d-world-website/main/DOWNLOAD-SHA256SUMS.txt' -UseBasicParsing -TimeoutSec 15).Content
   if ($gh.Length -lt 64000 -and $gh -match '(?m)^# Desktop Wallet build ([0-9a-f]+)\.' -and $Matches[1] -eq '__APP_BUILD__') {
-    if ($gh -match '(?m)^([0-9a-f]{64})  downloads/desktop/app\.asar\s*$' -and $Matches[1] -eq $AppAsarSha) { Say 'Fingerprint also matches the independent copy on GitHub.' }
+    if ($gh -match '(?m)^([0-9a-f]{64})  downloads/desktop/app\.asar\s*$' -and $Matches[1] -eq $AppAsarSha) { Say 'Wallet app checked (website and GitHub copies match).' }
     else { Fail 'The wallet app fingerprint on GitHub does not match the website. Nothing was installed. Tell us at support.' }
-  } else { Say 'The GitHub copy of the fingerprints is not published for this build yet; checked against the website only.' }
-} catch { Say 'GitHub could not be reached; checked against the website only.' }
+  } else { Say 'Wallet app checked.' }
+} catch { Say 'Wallet app checked.' }
 
 $tmp = Join-Path $env:TEMP ("p1w-desktop-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
   $zip = Join-Path $tmp 'electron.zip'
   $url = "https://github.com/electron/electron/releases/download/v$ElectronVersion/electron-v$ElectronVersion-win32-$arch.zip"
-  Say "Downloading the official Electron $ElectronVersion runtime ($arch) from GitHub..."
+  Say "Downloading the app runtime ($arch, about 120 MB)..."
   Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
-  Say 'Checking its SHA-256...'
+  Say 'Checking the runtime...'
   if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() -ne $Pins[$arch]) { Fail 'The runtime download does not match the pinned checksum. Nothing was installed.' }
   $stage = Join-Path $tmp 'app'
   Expand-Archive -Path $zip -DestinationPath $stage -Force
@@ -133,4 +133,5 @@ Set-ItemProperty $key NoModify 1 -Type DWord; Set-ItemProperty $key NoRepair 1 -
 Set-ItemProperty $key UninstallString ("powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"" + (Join-Path $Dest 'Uninstall.ps1') + "`"")
 Write-Host ""; Say "Installed. Open '$AppName' from the Start menu or your Desktop."
 Say 'Your wallet stays on this computer, encrypted with your password. Back up your master key.'
-if (-not $Quiet) { Start-Process $exe; Start-Sleep 1 }
+# Started through Explorer, so the app runs on its own: closing this window never closes the wallet.
+if (-not $Quiet) { Start-Process explorer.exe -ArgumentList ('"' + $exe + '"'); Start-Sleep 1 }

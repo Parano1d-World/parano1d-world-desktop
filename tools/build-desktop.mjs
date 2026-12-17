@@ -25,11 +25,11 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
   const skip = new Set(['downloads', '_worker.js', '_headers', '_routes.json', 'robots.txt', 'sitemap.xml', 'RELEASE-MANIFEST.json']);
   for (const e of fs.readdirSync(release)) if (!skip.has(e)) fs.cpSync(path.join(release, e), path.join(app, 'site', e), { recursive: true });
   fs.rmSync(path.join(app, 'site', 'merch', 'files'), { recursive: true, force: true }); // print files are for the printer only (40 MB); the app shows previews
-  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'second-copy.js', 'verifier-health.js', 'net-limits.js', 'keystore.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
+  for (const f of ['boot.js', 'main.js', 'package.json', 'mining-local.js', 'mining-service.js', 'mining-paths.js', 'local-ports.js', 'second-copy.js', 'verifier-health.js', 'net-limits.js', 'move-net.js', 'keystore.js', 'site-window.js', 'site-preload.js', 'approve-preload.js']) fs.copyFileSync(path.join(root, 'desktop', f), path.join(app, f));
   fs.copyFileSync(path.join(root, 'rig-companion', 'kit-verify.mjs'), path.join(app, 'kit-verify.mjs'));
   // The mining dashboard the Mac/Linux background service runs (mining-service.js), covered by the app.asar pin.
   fs.mkdirSync(path.join(app, 'rig-companion'), { recursive: true });
-  for (const f of ['agent.mjs', 'remote.mjs', 'telemetry.mjs', 'miner-install.mjs', 'hardware.mjs', 'kit-verify.mjs', 'kit-public-key.pem', 'dashboard.html', 'dashboard.js', 'dashboard.css', 'qr.js', 'mining-emblem-128.png', 'mining-wordmark.webp', 'favicon.ico']) fs.copyFileSync(path.join(root, 'rig-companion', f), path.join(app, 'rig-companion', f));
+  for (const f of ['agent.mjs', 'remote.mjs', 'telemetry.mjs', 'miner-install.mjs', 'hardware.mjs', 'diagnose.mjs', 'kit-verify.mjs', 'kit-public-key.pem', 'dashboard.html', 'dashboard.js', 'dashboard.css', 'qr.js', 'mining-emblem-128.png', 'mining-wordmark.webp', 'favicon.ico']) fs.copyFileSync(path.join(root, 'rig-companion', f), path.join(app, 'rig-companion', f));
   // Build id = fingerprint of the bundled site files; the app compares it with the published version.json to say
   // when an update is available.
   const walkAll = d => fs.readdirSync(d, { withFileTypes: true }).flatMap(e => e.isDirectory() ? walkAll(path.join(d, e.name)) : [path.join(d, e.name)]);
@@ -83,6 +83,14 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
   fs.writeFileSync(path.join(win, 'READ ME.txt'), `Parano1d World Desktop Wallet ${APP_VERSION}\r\n\r\n1. Extract this whole folder.\r\n2. Double-click Install.cmd.\r\n\r\nIt downloads the official Electron ${ELECTRON} runtime from GitHub, checks its SHA-256, adds the wallet app (checked too) and creates Start menu and Desktop shortcuts. To update, download and run the newest installer: your wallet data is kept. Uninstall from Settings > Apps.\r\n`);
   const zip = path.join(out, 'Parano1d-World-Wallet-Windows.zip');
   execFileSync('zip', ['-q', '-r', '-X', zip, 'Parano1d-World-Wallet-Windows'], { cwd: stage });
+  // One-file Windows Setup (owner, 11 Dec): the same checked Install.ps1 inside a normal installer window (NSIS).
+  // Published when makensis is installed on the build machine (apt-get install nsis); the zip stays as the fallback.
+  const winSetup = [];
+  try { execFileSync('makensis', ['-VERSION'], { stdio: 'pipe' });
+    const vi = (APP_VERSION.match(/\d+/g) || []).concat(['0', '0', '0', '0']).slice(0, 4).join('.');
+    execFileSync('makensis', ['-V2', `-DSRC=${win}`, `-DOUT=${path.join(out, 'Parano1d-World-Wallet-Setup.exe')}`, `-DVERSION=${APP_VERSION}`, `-DVIVERSION=${vi}`, path.join(inst, 'setup.nsi')], { stdio: 'pipe' });
+    if (fs.statSync(path.join(out, 'Parano1d-World-Wallet-Setup.exe')).size > 1e6) winSetup.push('Parano1d-World-Wallet-Setup.exe');
+  } catch (e) { console.warn('  Windows Setup.exe not built (' + String(e.message || e).split('\n')[0] + '); the .zip is offered.'); }
   // SHA256SUMS (the format sha256sum -c / shasum -a 256 -c read) and the checksums shown on the download page.
   // Signed + notarized Mac disk images (desktop/release/sign-mac.sh, run on the Mac) are published when present in
   // desktop/release/signed/: one per chip, renamed to fixed download names. Without them the page offers the Terminal install.
@@ -92,11 +100,20 @@ export async function buildDesktop({ release = path.join(root, 'release'), out =
     const src = fs.existsSync(signedDir) ? fs.readdirSync(signedDir).find(f => f.endsWith(`-${k}.dmg`)) : null;
     if (src && fs.statSync(path.join(signedDir, src)).size > 1e6) { fs.copyFileSync(path.join(signedDir, src), path.join(out, name)); macFiles.push(name); }
   }
-  const listed = ['Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'install.sh', 'app.asar', 'icon.png', 'icon.icns', ...macFiles, ...verifierFiles];
+  const listed = [...winSetup, 'Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'install.sh', 'app.asar', 'icon.png', 'icon.icns', ...macFiles, ...verifierFiles];
   fs.writeFileSync(path.join(out, 'SHA256SUMS'), listed.map(f => `${sha(path.join(out, f))}  ${f}`).join('\n') + '\n');
   { const page = path.join(path.dirname(path.dirname(out)), 'desktop-wallet.html');
     if (fs.existsSync(page)) { const t = fs.readFileSync(page, 'utf8').split('__SHA_INSTALL_SH__').join(sha(path.join(out, 'install.sh'))).split('__SHA_WIN_ZIP_UPPER__').join(sha(path.join(out, 'Parano1d-World-Wallet-Windows.zip')).toUpperCase()).split('__SHA_LINUX_DEB__').join(sha(path.join(out, 'Parano1d-World-Wallet-Linux.deb'))); fs.writeFileSync(page, t); } }
-  fs.writeFileSync(path.join(out, 'version.json'), JSON.stringify({ version: APP_VERSION, build: BUILD, electron: ELECTRON, files: Object.fromEntries(['app.asar', 'install.sh', 'Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'icon.png', 'icon.icns', ...macFiles, 'SHA256SUMS'].map(f => [f, { sha256: sha(path.join(out, f)), bytes: fs.statSync(path.join(out, f)).size }])) }, null, 1));
+  fs.writeFileSync(path.join(out, 'version.json'), JSON.stringify({ version: APP_VERSION, build: BUILD, electron: ELECTRON, files: Object.fromEntries([...winSetup, 'app.asar', 'install.sh', 'Parano1d-World-Wallet-Windows.zip', 'Parano1d-World-Wallet-Linux.deb', 'icon.png', 'icon.icns', ...macFiles, 'SHA256SUMS'].map(f => [f, { sha256: sha(path.join(out, f)), bytes: fs.statSync(path.join(out, f)).size }])) }, null, 1));
+  // Files over the site's 25 MiB per-file limit (the signed Mac dmgs) go up as 16 MiB pieces <name>.partN, and the site's
+  // worker joins them back into one normal download at the same address (_worker.js, bigDownload). pieces.json holds the
+  // size, piece count and SHA-256 of each whole file; SHA256SUMS above already lists the whole file's hash.
+  const PIECE = 16 * 1024 * 1024, pieces = {};
+  for (const f of fs.readdirSync(out)) { const full = path.join(out, f), size = fs.statSync(full).size; if (size <= 24 * 1024 * 1024) continue;
+    if (!/^Parano1d-World-Wallet-Mac-(AppleSilicon|Intel)\.dmg$/.test(f)) throw new Error(`${f} is over the site's file limit and has no piece rule`);
+    const buf = fs.readFileSync(full), n = Math.ceil(size / PIECE); for (let i = 0; i < n; i++) fs.writeFileSync(path.join(out, `${f}.part${i + 1}`), buf.subarray(i * PIECE, Math.min(size, (i + 1) * PIECE)));
+    pieces[f] = { size, sha256: sha(full), pieces: n, pieceBytes: PIECE }; fs.rmSync(full); }
+  fs.writeFileSync(path.join(out, 'pieces.json'), JSON.stringify(pieces, null, 1) + '\n');
   fs.rmSync(stage, { recursive: true, force: true });
   return vars;
 }

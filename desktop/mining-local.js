@@ -329,13 +329,31 @@ WantedBy=default.target
     if (WIN) { try { return (await liveManifest()).files?.[ZIP]?.kitBuild || null; } catch { return null; } }
     return `${appBuild}+${core.version}`;
   }
+  // A problem the dashboard found (rig-companion/diagnose.mjs), passed on as plain text only.
+  function cleanProblem(p) {
+    if (!p || typeof p.title !== 'string') return null; const t = (x, n) => String(x || '').slice(0, n);
+    return { code: t(p.code, 30), title: t(p.title, 120), text: t(p.text, 600), steps: (Array.isArray(p.steps) ? p.steps : []).slice(0, 3).map(x => t(x, 200)),
+      buttons: (Array.isArray(p.buttons) ? p.buttons : []).slice(0, 3).map(b => ({ id: t(b?.id, 30), label: t(b?.label, 40), ...(typeof b?.href === 'string' && /^https:\/\/www\.nvidia\.com\//.test(b.href) ? { href: b.href } : {}) })), details: p.details ? t(p.details, 400) : null };
+  }
+  // Before installing on Windows: does this computer have an NVIDIA card the GPU miner can use? (fixed commands, no shell)
+  function gpuCheck() {
+    if (!WIN) return null;
+    const { execFileSync } = require('child_process'); let nvidia = [], adapters = [], laptop = false, read = false;
+    try { nvidia = String(execFileSync('nvidia-smi', ['--query-gpu=name,driver_version', '--format=csv,noheader'], { timeout: 5000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })).split(/\r?\n/).map(l => l.split(',').map(x => x.trim())).filter(a => a[0]).slice(0, 16).map(([name, driver]) => ({ name: name.slice(0, 80), driver: /^[\d.]+$/.test(driver || '') ? driver : null })); read = true; } catch {}
+    try { const j = JSON.parse(String(execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', '$v = @(Get-CimInstance Win32_VideoController | Select-Object Name); $b = @(Get-CimInstance Win32_Battery).Count; ConvertTo-Json -Compress @{ v = $v; b = $b }'], { timeout: 8000, encoding: 'utf8', windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] })));
+      adapters = (Array.isArray(j.v) ? j.v : [j.v]).map(x => String(x?.Name || '').trim()).filter(n => n && !/basic display|remote display|virtual/i.test(n)).slice(0, 8); laptop = Number(j.b) > 0; read = true; } catch {}
+    if (!read) return null; // couldn't look (no PowerShell answer): the dashboard checks again before it starts anything
+    const major = d => Number(String(d || '').split('.')[0]) || 0, old = nvidia.find(g => major(g.driver) < 580);
+    return { nvidia, others: adapters.filter(n => !/nvidia|geforce|quadro|rtx|gtx/i.test(n)), nvidiaListed: adapters.some(n => /nvidia|geforce|quadro|rtx|gtx/i.test(n)), laptop,
+      gpu: nvidia.length ? (old ? 'driver' : 'ok') : adapters.some(n => /nvidia|geforce|quadro|rtx|gtx/i.test(n)) ? 'driver' : 'unavailable', driver: old?.driver || null };
+  }
   // Live state of the miner on this computer, straight from its dashboard (no pairing).
   async function control() {
     const s = await call('/api/status', null, 'GET'), t = s.telemetry || {};
     return { running: Boolean(s.running), mode: s.launched?.mode || s.preferredMode || null, preferredMode: s.preferredMode || null, hashrate: typeof t.hashrateText === 'string' ? t.hashrateText.slice(0, 40) : null,
       accepted: Number.isFinite(t.accepted) ? t.accepted : null, rejected: Number.isFinite(t.rejected) ? t.rejected : null, startedAt: s.startedAt || null,
       payout: typeof s.payout === 'string' ? s.payout : null, pool: typeof s.launched?.pool === 'string' ? s.launched.pool.slice(0, 60) : null, worker: typeof (s.launched?.worker || s.settings?.worker) === 'string' ? String(s.launched?.worker || s.settings.worker).slice(0, 24) : null, note: s.stop?.message || s.safetyEvent?.message || null, phoneControl: s.phoneControl ? { enabled: s.phoneControl.enabled === true, since: typeof s.phoneControl.since === 'string' ? s.phoneControl.since : null } : null,
-      lastLog: Array.isArray(s.logs) && s.logs.length ? String(s.logs[s.logs.length - 1].line || '').slice(0, 200) : null };
+      lastLog: Array.isArray(s.logs) && s.logs.length ? String(s.logs[s.logs.length - 1].line || '').slice(0, 200) : null, problem: cleanProblem(s.problem) };
   }
 
   const start = (action, fn) => { if (busy()) return jsonRes({ ok: false, error: 'Another mining step is still running.' }, 409); job = { action, state: 'starting', since: Date.now() }; fn().catch(e => set('failed', { error: String(e?.message || e).slice(0, 300) })); return jsonRes({ ok: true, job }, 202); };
@@ -348,12 +366,13 @@ WantedBy=default.target
     if (p === 'status' && req.method === 'GET') {
       const inst = supported && installed(), cur = inst ? currentBuild() : null, latest = supported ? await latestBuild() : null;
       return jsonRes({ ok: true, supported, platform, kinds: WIN ? ['gpu', 'cpu'] : ['cpu'], installed: inst, current: cur, latest,
-        updateAvailable: Boolean(inst && latest && latest !== cur), dashboard: inst ? await dashUp() : false, job });
+        updateAvailable: Boolean(inst && latest && latest !== cur), dashboard: inst ? await dashUp() : false, job, hw: !inst || u.searchParams.get('check') === '1' ? gpuCheck() : null });
     }
     if (!supported) return jsonRes({ ok: false, error: POSIX ? 'There is no official Parano1d node for this processor.' : 'Installing mining from the app works on Windows, Mac and Linux.' }, 400);
     if (p === 'install' && req.method === 'POST') {
       const b = await body(req);
       if (!(WIN ? ['gpu', 'cpu'] : ['cpu']).includes(b.kind)) return jsonRes({ ok: false, error: WIN ? 'Choose GPU or CPU.' : 'On this computer, mining uses the processor (CPU).' }, 400);
+      if (b.kind === 'gpu') { const h = gpuCheck(); if (h && h.gpu !== 'ok') return jsonRes({ ok: false, error: h.gpu === 'driver' ? 'Your NVIDIA driver needs updating before GPU mining. Install the newest driver from nvidia.com, restart, then try again, or mine with your processor.' : 'GPU mining needs an NVIDIA graphics card. Choose Processor (CPU) instead.' }, 400); }
       const payout = String(b.payout || '').trim().toLowerCase(); if (!ADDR.test(payout)) return jsonRes({ ok: false, error: 'Choose the wallet that receives the mining rewards.' }, 400);
       if (installed()) return jsonRes({ ok: false, error: 'Mining is already installed on this computer.' }, 409);
       return start('install', () => install({ kind: b.kind, p2p: b.p2p === true, payout, label: typeof b.label === 'string' ? b.label.replace(/[^\w .'-]/g, '') : '', start: b.start === true }));
@@ -362,6 +381,7 @@ WantedBy=default.target
     if (p === 'uninstall' && req.method === 'POST') { const b = await body(req); if (String(b.confirm || '').trim().toUpperCase() !== 'UNINSTALL') return jsonRes({ ok: false, error: 'Type UNINSTALL to confirm.' }, 400); if (!installed()) return jsonRes({ ok: false, error: 'Mining is not installed on this computer.' }, 409); return start('uninstall', () => uninstall({ deleteChain: b.deleteChain === true })); }
     // Control the miner on this computer directly: status, Start, Stop. (Payout, pool and miner are changed only
     // in the dashboard itself.)
+    if (p === 'check' && req.method === 'POST') { try { const r = await call('/api/hardware/check', {}); return jsonRes({ ok: true, problem: cleanProblem(r.problem), gpu: r.check?.gpu || null }); } catch (e) { return jsonRes({ ok: false, error: e.message }, 400); } }
     if (p === 'control' && req.method === 'GET') { try { return jsonRes({ ok: true, ...(await control()) }); } catch (e) { return jsonRes({ ok: false, error: e.message }, 400); } }
     if ((p === 'start' || p === 'stop') && req.method === 'POST') {
       if (busy()) return jsonRes({ ok: false, error: 'Wait for the current mining step to finish.' }, 409);

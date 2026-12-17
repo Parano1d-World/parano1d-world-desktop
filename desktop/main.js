@@ -42,6 +42,7 @@ async function serve(req) {
   if (u.pathname === '/local/update' && req.method === 'GET') return updateRoute();
   if (u.pathname.startsWith('/local/mining/')) return localMining(req, u);
   if (u.pathname === '/local/uninstall' && req.method === 'POST') return uninstallRoute(req);
+  if (u.pathname.startsWith('/local/move/')) return moveRoute(req, u);
   let rel = decodeURIComponent(u.pathname); if (rel === '/' || rel === '') rel = '/index.html';
   const file = path.normalize(path.join(ROOT, rel));
   if (!file.startsWith(ROOT + path.sep)) return new Response('Forbidden', { status: 403 });
@@ -90,11 +91,15 @@ function runVerifier(request, timeoutMs) {
     child.stderr.on('data', d => { if (err.length < 20_000) err += d; });
     child.on('error', e => { clearTimeout(timer); reject(e); });
     child.on('close', code => { clearTimeout(timer);
-      if (code !== 0) { const line = err.split('\n').find(l => l.startsWith('Error:')) || 'Error: The on-device verifier failed'; return reject(new Error(line.replace(/^Error:\s*/, '').slice(0, 240))); }
+      if (code !== 0) { // keep the program's own words (first Error: line, else its last line) and a short log for support
+        const lines = err.split(/\r?\n/).map(l => l.trim()).filter(Boolean), line = lines.find(l => l.startsWith('Error:')) || lines[lines.length - 1] || `The on-device verifier failed (exit ${code})`;
+        try { fs.writeFileSync(path.join(app.getPath('userData'), 'verifier-last-error.txt'), `${new Date().toISOString()} op=${request.op} exit=${code}\n${err.slice(-4000)}`); } catch {}
+        return reject(new Error(line.replace(/^Error:\s*/, '').slice(0, 240))); }
       try { resolve(JSON.parse(out)); } catch { reject(new Error('The on-device verifier returned unreadable output.')); } });
     child.stdin.end(JSON.stringify({ ...request, artifacts: verifierArtifacts(), data_dir: verifierData() }));
   });
-  verifierBusy = job.finally(() => { verifierBusy = null; });
+  // The busy marker never rejects itself (the caller gets the error from job): no unhandled rejection when a check fails.
+  verifierBusy = job.catch(() => {}).finally(() => { verifierBusy = null; });
   return job;
 }
 const jsonRes = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: secure({ 'content-type': 'application/json', 'cache-control': 'no-store' }) });
@@ -174,6 +179,22 @@ async function verifierRoute(req, u) {
 // ---- Optional: tie the wallet to this computer's keystore (keystore.js). Off unless switched on in Settings. ----
 let keystore = null;
 const theKeystore = () => keystore || (keystore = require('./keystore.js').createKeystore({ safeStorage, file: path.join(app.getPath('userData'), 'vault-keystore.bin') }));
+// Move or sync over Wi-Fi: this process only carries sealed bytes between the window and the phone (move-net.js).
+const moveNet = require('./move-net.js');
+async function moveRoute(req, u) {
+  const what = u.pathname.slice('/local/move/'.length);
+  try {
+    if (what === 'listen' && req.method === 'POST') return jsonRes({ ok: true, ...(await moveNet.listen()) });
+    if (what === 'poll' && req.method === 'GET') return jsonRes({ ok: true, ...moveNet.poll(String(u.searchParams.get('s') || '')) });
+    if ((what === 'send' || what === 'close') && req.method === 'POST') {
+      const buf = Buffer.from(await req.arrayBuffer()); if (buf.length > 4_000_000) return jsonRes({ ok: false, error: 'Too large' }, 413);
+      let b; try { b = JSON.parse(buf.toString('utf8') || '{}'); } catch { return jsonRes({ ok: false, error: 'Invalid request' }, 400); }
+      if (what === 'close') { moveNet.close(String(b.s || ''), 'closed'); return jsonRes({ ok: true }); }
+      return jsonRes({ ok: moveNet.send(String(b.s || ''), String(b.data || '')) });
+    }
+  } catch (e) { return jsonRes({ ok: false, error: String(e?.message || 'Network error').slice(0, 160) }, 503); }
+  return jsonRes({ ok: false, error: 'Not found' }, 404);
+}
 async function keystoreRoute(req, u) {
   const what = u.pathname.slice('/local/keystore/'.length), ks = theKeystore();
   if (what === 'status' && req.method === 'GET') return jsonRes({ ok: true, available: ks.available(), exists: ks.exists() });
@@ -338,4 +359,5 @@ pendingLink = linkFrom(process.argv);
 app.whenReady().then(() => { if (pendingLink) { const p = pendingLink; pendingLink = null; setTimeout(() => openLink(p), 300); } });
 app.on('second-instance', (_e, argv) => { const l = linkFrom(argv); if (l) return openLink(l); const w = BrowserWindow.getAllWindows()[0]; if (w) { if (w.isMinimized()) w.restore(); w.focus(); } });
 app.on('before-quit', () => { app.isQuitting = true; });
+app.on('before-quit', () => moveNet.close());
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
